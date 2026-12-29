@@ -2043,6 +2043,32 @@ class VismolGLCore:
         pixel_size = 2.0 / (float(proj[1, 1]) * height)
         return distance, pixel_size, normals
 
+    def _read_opacity(self, width, height):
+        """ Opacity of every pixel of the scene, as a (height, width) float32
+            array (0 = only background, 1 = opaque), top row first. Draws into
+            the currently bound framebuffer.
+
+            The scene is drawn over white and over black: what differs between
+            the two is what the background contributes to the pixel. This
+            covers at once everything that lets the background through -- the
+            fog (which fades to the background colour), translucent surfaces,
+            the soft edges of lines and labels.
+        """
+        background = self.bckgrnd_color
+        images = []
+        try:
+            for value in (1.0, 0.0):
+                self.bckgrnd_color = np.array([value, value, value, 1.0], dtype=np.float32)
+                self.render()
+                GL.glFinish()
+                GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
+                data = GL.glReadPixels(0, 0, width, height, GL.GL_RGB, GL.GL_UNSIGNED_BYTE)
+                images.append(np.frombuffer(data, dtype=np.uint8).reshape((height, width, 3)).astype(np.int16))
+        finally:
+            self.bckgrnd_color = background
+        through = (images[0] - images[1]).mean(-1, dtype=np.float32) / 255.0
+        return np.ascontiguousarray(np.flip(np.clip(1.0 - through, 0.0, 1.0), axis=0))
+
     def render_to_image(self, scale_factor=1, return_depth=False):
         """ Renders the current scene into an offscreen framebuffer at
             scale_factor times the widget's current resolution, then
@@ -2082,8 +2108,9 @@ class VismolGLCore:
                      width*scale_factor, 4), or None if the offscreen
                      framebuffer could not be created/completed.
             With return_depth: (image, depth) where depth is a dict with
-            "distance", "pixel_size", "normals", "scale_factor" and
-            "background" (its rgb colour); None on failure.
+            "distance", "pixel_size", "normals", "scale_factor", "opacity"
+            (see _read_opacity()) and "background" (its rgb colour); None on
+            failure.
         """
         if scale_factor == 1 and not return_depth:
             # No offscreen framebuffer needed - just read whatever is
@@ -2175,9 +2202,11 @@ class VismolGLCore:
             image = np.frombuffer(data, dtype=np.uint8).reshape((new_height, new_width, 4))
             image = np.ascontiguousarray(np.flip(image, axis=0))
             if return_depth:
+                opacity = self._read_opacity(new_width, new_height)
                 distance, pixel_size, normals = self._read_solid_depth(new_width, new_height)
                 return image, {"distance": distance, "pixel_size": pixel_size,
                                "normals": normals, "scale_factor": scale_factor,
+                               "opacity": opacity,
                                "background": [float(c) for c in self.bckgrnd_color[:3]]}
             return image
 

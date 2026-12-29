@@ -25,8 +25,7 @@
 from vismol.utils.debug import dprint
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, Gdk
-from gi.repository import GdkPixbuf
+from gi.repository import Gtk, Gdk, GLib
 
 from logging import getLogger
 from vismol.libgl.vismol_glcore import VismolGLCore
@@ -943,7 +942,7 @@ class VismolGTKWidget(_WidgetBase):
         """ Renders a fresh frame and reads it back from the OpenGL
             framebuffer as a numpy RGBA array (height, width, 4), ready
             to be saved or further processed (e.g. the cartoon filter in
-            PreviewWindow).
+            vismol.gui.export_window).
 
             Keyword arguments:
             scale_factor -- render at this multiple of the widget's
@@ -1038,20 +1037,20 @@ class VismolGTKWidget(_WidgetBase):
         dprint("Imagem salva em {}".format(filename))
         return True
 
-    def open_export_preview(self):
-        """ Captures the current OpenGL view (at screen resolution, for
-            a cheap live preview) and opens the interactive Preview/Export
-            window (PreviewWindow). From there the user can toggle/tweak
-            the cartoon filter, save/load named style presets, and export
-            the final PNG at a chosen resolution multiplier - which
-            re-captures the scene at full quality rather than upscaling
-            this preview image.
+    def open_export_preview(self, movie_object=None):
+        """ Captures the current OpenGL view (at screen resolution, for the
+            preview) and opens the Export window (vismol.gui.export_window):
+            pictures, movies and flat figures. Exporting captures the scene
+            again at the chosen size. movie_object: open in Movie mode, with
+            this object's trajectory. Returns the window, or None.
         """
         captured = self.capture_screenshot(return_depth=True)
         if captured is None:
             return
         image, depth = captured
-        open_preview(image, glwidget=self, depth=depth)
+        # imported here: export_window itself imports the styles from this module
+        from vismol.gui.export_window import open_export_window
+        return open_export_window(image, glwidget=self, depth=depth, movie_object=movie_object)
 
 
 
@@ -1327,20 +1326,54 @@ def apply_depth_halo(img, depth, params):
     return Image.fromarray((rgb * (1.0 - halo) + back * halo).astype(np.uint8), mode="RGB")
 
 
-def apply_transparent_background(img, depth):
-    """ Returns img as RGBA with the background made transparent. A pixel
-        counts as background when nothing solid was drawn there AND it still
-        has the background colour, so lines, labels and contours drawn over
-        the background are kept; their antialiased edges get partial alpha. """
+def _max_around(array, radius):
+    """ The largest value in the square of +-radius pixels around each pixel. Windows are doubled
+        by shifting, so a wide one costs little (PIL's MaxFilter takes ~20 s at 4x resolution). """
+    for axis in (0, 1):
+        padding = [(radius, radius) if a == axis else (0, 0) for a in (0, 1)]
+        out = np.moveaxis(np.pad(array, padding, mode="edge"), axis, 0)
+        size, width = 1, 2 * radius + 1
+        while size < width:
+            step = min(size, width - size)
+            out = np.maximum(out[:-step], out[step:])
+            size += step
+        array = np.moveaxis(out, 0, axis)
+    return array
+
+
+def apply_transparent_background(img, depth, line_width=1.0):
+    """ Returns img as RGBA with the background made transparent, also where
+        it only shows through: fog, translucent surfaces and soft edges get
+        partial alpha, from the opacity measured by
+        VismolGLCore._read_opacity(). Over the original background the result
+        looks the same as img.
+
+        What the styles draw outside the objects (contour lines) is not in
+        that map: it takes the opacity of the object next to it, so that the
+        outline of a fogged atom fades with the atom. line_width (pixels at
+        screen resolution) tells how far such a line can be from its object.
+    """
     rgb = np.asarray(img.convert("RGB"), dtype=np.float32)
     back = np.array(depth.get("background", [1.0, 1.0, 1.0]), dtype=np.float32) * 255.0
-    difference = np.abs(rgb - back).max(-1)
-    alpha = np.clip(difference / 48.0, 0.0, 1.0)
-    alpha[np.isfinite(depth["distance"])] = 1.0
-    # remove the background colour already blended into the soft edges
+    alpha = depth.get("opacity")
+    if alpha is None:                  # no opacity map: solid or background
+        drawn = np.clip(np.abs(rgb - back).max(-1) / 48.0, 0.0, 1.0)
+        alpha = np.where(np.isfinite(depth["distance"]), 1.0, drawn).astype(np.float32)
+    else:
+        # only where the scene itself has nothing: inside an object the map is right
+        ink = (alpha < 1.0 / 255.0) & (rgb != back.round()).any(-1)
+        if ink.any():
+            near = _max_around(alpha, int(np.ceil((line_width + 2.0) * depth.get("scale_factor", 1))))[ink]
+            # the least opacity that explains the colour: a half-dark pixel at the soft edge of a black
+            # line is black at 50 %, not grey (which would leave a pale rim over another background)
+            color = rgb[ink]
+            room = np.where(color < back, back, 255.0 - back)
+            alpha = alpha.copy()
+            alpha[ink] = np.minimum((np.abs(color - back) / np.maximum(room, 1.0)).max(-1), near)
+    # remove the background colour already blended into the picture
     a = np.maximum(alpha, 1e-3)[..., None]
     color = np.clip((rgb - back * (1.0 - a)) / a, 0.0, 255.0)
-    out = np.dstack((color, alpha[..., None] * 255.0)).astype(np.uint8)
+    out = np.dstack((color, alpha[..., None] * 255.0)).round().astype(np.uint8)
     return Image.fromarray(out, mode="RGBA")
 
 
@@ -1461,7 +1494,7 @@ class RenderStylePreset:
         if has_depth and params.get("halo"):
             out = apply_depth_halo(out, depth, params)
         if has_depth and params.get("transparent_background"):
-            out = apply_transparent_background(out, depth)
+            out = apply_transparent_background(out, depth, params.get("line_width", FILTER_DEFAULTS["line_width"]))
         return out
 
     @staticmethod
@@ -1498,444 +1531,3 @@ class RenderStylePreset:
         names = [os.path.splitext(f)[0] for f in os.listdir(presets_dir)
                   if f.endswith(".json")]
         return sorted(names)
-
-
-# ---------------------------------------------------------------------------
-# GTK preview window
-# ---------------------------------------------------------------------------
-
-class PreviewWindow(Gtk.Window):
-    """ Shows a small live preview of the current OpenGL view with an
-        optional cartoon filter, lets the user tweak the filter with
-        sliders, save/load named style presets, and export the result at
-        a chosen resolution.
-
-        Unlike a quick "process the already-captured image" approach,
-        Export re-captures the scene through glwidget at the requested
-        scale_factor (via VismolGTKWidget.capture_screenshot /
-        VismolGLCore.render_to_image) so the exported PNG is rendered at
-        full quality, not an upscaled/blurred copy of the small preview.
-    """
-
-    def __init__(self, image_array, glwidget, depth=None):
-        super().__init__(title="Export Image")
-        self.glwidget = glwidget
-        # depth map matching image_array, for the "contour" style
-        self.preview_depth = depth
-
-        self.set_default_size(640, 420)
-        # Independent top-level window, not a nested mainloop: closing it
-        # only destroys this window, it doesn't quit the application.
-        self.connect("destroy", lambda *_: None)
-
-        # imagem original (PIL) - this is just the cheap on-screen-res
-        # capture used for the live preview, not what gets exported.
-        self.original = Image.fromarray(image_array)
-        #self.preview_base = self.original.resize(
-        #    (max(1, self.original.width // 4), max(1, self.original.height // 4))
-        #)
-        self.preview_base = self.original
-
-        # layout principal
-        self.general_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        self.general_box.set_border_width(10)
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        self.general_box.pack_start(box, True, True, 0)
-        
-        self.add(self.general_box)
-
-        self.image_widget = Gtk.Image()
-        box.pack_start(self.image_widget, True, True, 0)
-
-        controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        box.pack_start(controls, False, False, 0)
-
-        # modo de filtro: nenhum, contorno (cor original, estilo PyMOL
-        # ray_trace_mode 1), ou cartoon (cor posterizada + contorno,
-        # estilo PyMOL ray_trace_mode 3).
-        mode_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        
-        self.btn_refresh = Gtk.Button(label="Refresh")
-        self.btn_refresh.connect("clicked", self.on_refresh_image)
-        
-        controls.pack_start(self.btn_refresh, False, False, 0)
-        
-        mode_box.pack_start(Gtk.Label(label="Style:"), False, False, 0)
-        self.mode_combo = Gtk.ComboBoxText()
-        self._mode_labels = [
-            #("none", "Sem efeito"),
-            #("outline", "Contorno (cor original)"),
-            #("cartoon", "Cartoon (posterizado)"),
-            
-            ("none"   , "No effect"), 
-            ("contour", "Contour (from geometry)"),
-            ("pencil" , "Pencil (hatching)"),
-            ("outline", 'Outline (original color)'), 
-            ("cartoon", "Cartoon (posterized)"),
-        ]
-        for _, label in self._mode_labels:
-            self.mode_combo.append_text(label)
-        self.mode_combo.set_active(0)
-        self.mode_combo.connect("changed", self.on_change)
-        mode_box.pack_start(self.mode_combo, False, False, 0)
-        controls.pack_start(mode_box, False, False, 0)
-
-        self.blur = self._create_slider("Blur", 0.0, 5.0,
-                                         FILTER_DEFAULTS["blur"], controls)
-        self.colors = self._create_slider("Color (cartoon mode only)", 2, 64,
-                                           FILTER_DEFAULTS["colors"], controls)
-        self.edge = self._create_slider("Borders", 0, 255,
-                                         FILTER_DEFAULTS["edge_threshold"], controls)
-        self.blend = self._create_slider("Contour Intensity", 0.0, 1.0,
-                                          FILTER_DEFAULTS["blend"], controls)
-
-        controls.pack_start(Gtk.Separator(), False, False, 4)
-
-        # --- "Contour (from geometry)" and "Pencil" styles ---
-        self.line_width = self._create_slider("Contour width", 0.5, 6.0,
-                                              FILTER_DEFAULTS["line_width"], controls)
-        contour_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        contour_box.pack_start(Gtk.Label(label="Contour color:"), False, False, 0)
-        self.line_color = Gtk.ColorButton()
-        self.line_color.set_rgba(Gdk.RGBA(*FILTER_DEFAULTS["line_color"], 1.0))
-        self.line_color.connect("color-set", self.on_change)
-        contour_box.pack_start(self.line_color, False, False, 0)
-        controls.pack_start(contour_box, False, False, 0)
-        self.inner_lines = Gtk.CheckButton(label="Inner lines (atom/bond joints, creases)")
-        self.inner_lines.set_active(FILTER_DEFAULTS["inner_lines"])
-        self.inner_lines.connect("toggled", self.on_change)
-        controls.pack_start(self.inner_lines, False, False, 0)
-
-        controls.pack_start(Gtk.Separator(), False, False, 4)
-
-        # --- effects, combined with whatever style is selected ---
-        self.chk_ao = Gtk.CheckButton(label="Ambient occlusion")
-        self.chk_ao.set_active(FILTER_DEFAULTS["ao"])
-        self.chk_ao.connect("toggled", self.on_change)
-        controls.pack_start(self.chk_ao, False, False, 0)
-        self.ao_strength = self._create_slider("Occlusion strength", 0.0, 1.0,
-                                               FILTER_DEFAULTS["ao_strength"], controls)
-        self.chk_halo = Gtk.CheckButton(label="Depth halo")
-        self.chk_halo.set_active(FILTER_DEFAULTS["halo"])
-        self.chk_halo.connect("toggled", self.on_change)
-        controls.pack_start(self.chk_halo, False, False, 0)
-        self.chk_transparent = Gtk.CheckButton(label="Transparent background")
-        self.chk_transparent.set_active(FILTER_DEFAULTS["transparent_background"])
-        self.chk_transparent.connect("toggled", self.on_change)
-        controls.pack_start(self.chk_transparent, False, False, 0)
-
-        controls.pack_start(Gtk.Separator(), False, False, 4)
-
-        # --- presets: salvar/carregar o conjunto de parâmetros acima ---
-        preset_label = Gtk.Label(label="Style Preset:")
-        preset_label.set_halign(Gtk.Align.START)
-        controls.pack_start(preset_label, False, False, 0)
-
-        self.preset_combo = Gtk.ComboBoxText()
-        self._refresh_preset_list()
-        controls.pack_start(self.preset_combo, False, False, 0)
-
-        preset_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        load_btn = Gtk.Button(label="Load...")
-        load_btn.connect("clicked", self.on_load_preset)
-        preset_btn_box.pack_start(load_btn, True, True, 0)
-        save_btn = Gtk.Button(label="Save As...")
-        save_btn.connect("clicked", self.on_save_preset)
-        preset_btn_box.pack_start(save_btn, True, True, 0)
-        controls.pack_start(preset_btn_box, False, False, 0)
-
-        controls.pack_start(Gtk.Separator(), False, False, 4)
-
-        # --- export: escala + caminho do arquivo ---
-        scale_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        scale_box.pack_start(Gtk.Label(label="Resolution:"), False, False, 0)
-        self.scale_combo = Gtk.ComboBoxText()
-        for option in ["1x (screen)", "2x", "3x", "4x"]:
-            self.scale_combo.append_text(option)
-        self.scale_combo.set_active(1)  # default 2x, já que é o motivo de ter essa janela
-        scale_box.pack_start(self.scale_combo, False, False, 0)
-        controls.pack_start(scale_box, False, False, 0)
-
-        export_btn = Gtk.Button(label="Export PNG...")
-        export_btn.connect("clicked", self.on_export)
-        controls.pack_start(export_btn, False, False, 0)
-
-        self.status_label = Gtk.Label(label="")
-        self.status_label.set_halign(Gtk.Align.START)
-        self.general_box.pack_start(self.status_label, False, False, 0)
-
-        self.update_preview()
-
-    def _create_slider(self, label, minv, maxv, default, parent):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        parent.pack_start(box, False, False, 0)
-
-        lbl = Gtk.Label(label=label)
-        lbl.set_halign(Gtk.Align.START)
-        box.pack_start(lbl, False, False, 0)
-
-        adj = Gtk.Adjustment(default, minv, maxv, 0.1, 1, 0)
-        scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj)
-        scale.connect("value-changed", self.on_change)
-        box.pack_start(scale, False, False, 0)
-        return scale
-
-    def _current_preset(self, name="default"):
-        """ Builds a RenderStylePreset from the current state of every
-            control in the window.
-        """
-        mode_index = self.mode_combo.get_active()
-        mode = self._mode_labels[mode_index][0] if mode_index >= 0 else "none"
-        return RenderStylePreset(
-            name=name,
-            filter_mode=mode,
-            filter_params={
-                "blur": self.blur.get_value(),
-                "colors": int(self.colors.get_value()),
-                "edge_threshold": int(self.edge.get_value()),
-                "blend": self.blend.get_value(),
-                "line_width": self.line_width.get_value(),
-                "line_color": list(self.line_color.get_rgba())[:3],
-                "inner_lines": self.inner_lines.get_active(),
-                "ao": self.chk_ao.get_active(),
-                "ao_strength": self.ao_strength.get_value(),
-                "halo": self.chk_halo.get_active(),
-                "transparent_background": self.chk_transparent.get_active(),
-            },
-        )
-
-    def _apply_preset_to_controls(self, preset):
-        """ Pushes a RenderStylePreset's values into the sliders/mode
-            combo (the reverse of _current_preset), then refreshes the
-            preview.
-        """
-        mode_to_index = {mode: i for i, (mode, _) in enumerate(self._mode_labels)}
-        self.mode_combo.set_active(mode_to_index.get(preset.filter_mode, 0))
-        self.blur.set_value(preset.filter_params.get("blur", FILTER_DEFAULTS["blur"]))
-        self.colors.set_value(preset.filter_params.get("colors", FILTER_DEFAULTS["colors"]))
-        self.edge.set_value(preset.filter_params.get("edge_threshold", FILTER_DEFAULTS["edge_threshold"]))
-        self.blend.set_value(preset.filter_params.get("blend", FILTER_DEFAULTS["blend"]))
-        self.line_width.set_value(preset.filter_params.get("line_width", FILTER_DEFAULTS["line_width"]))
-        self.line_color.set_rgba(Gdk.RGBA(*preset.filter_params.get("line_color", FILTER_DEFAULTS["line_color"])[:3], 1.0))
-        self.inner_lines.set_active(bool(preset.filter_params.get("inner_lines", True)))
-        self.chk_ao.set_active(bool(preset.filter_params.get("ao", False)))
-        self.ao_strength.set_value(preset.filter_params.get("ao_strength", FILTER_DEFAULTS["ao_strength"]))
-        self.chk_halo.set_active(bool(preset.filter_params.get("halo", False)))
-        self.chk_transparent.set_active(bool(preset.filter_params.get("transparent_background", False)))
-        self.update_preview()
-
-    def update_preview(self):
-        preset = self._current_preset()
-        img = preset.apply(self.preview_base, self.preview_depth)
-        if img.mode == "RGBA":
-            # show transparency over a checkerboard
-            yy, xx = np.mgrid[0:img.height, 0:img.width]
-            board = np.where(((xx // 12 + yy // 12) % 2)[..., None] == 0, 200, 240).astype(np.uint8)
-            img = Image.alpha_composite(Image.fromarray(np.dstack((board, board, board, np.full_like(board, 255))), mode="RGBA"),
-                                        img).convert("RGB")
-
-        data = np.array(img)
-        height, width, _ = data.shape
-
-        pixbuf = GdkPixbuf.Pixbuf.new_from_data(
-            data.tobytes(),
-            GdkPixbuf.Colorspace.RGB,
-            False,
-            8,
-            width,
-            height,
-            width * 3
-        )
-        # keep a reference alive for the lifetime of the pixbuf - GTK
-        # doesn't copy the buffer, only holds this Python object's data
-        self._preview_pixbuf_data = data
-        self.image_widget.set_from_pixbuf(pixbuf)
-
-    def on_change(self, widget):
-        self.update_preview()
-
-    def _refresh_preset_list(self):
-        self.preset_combo.remove_all()
-        for name in RenderStylePreset.list_presets():
-            self.preset_combo.append_text(name)
-
-    def on_refresh_image (self, widget):
-        """ Function doc """
-        dprint('Refresh image')
-        captured = self.glwidget.capture_screenshot(return_depth=True)
-        if captured is None:
-            return
-        image, self.preview_depth = captured
-        self.preview_base =  Image.fromarray(image)
-        self.update_preview()
-        
-    def on_save_preset(self, widget):
-        dialog = Gtk.Dialog(title="Save Preset", transient_for=self, modal=True)
-        dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
-                            Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
-        entry = Gtk.Entry()
-        entry.set_text("my style")
-        entry.set_activates_default(True)
-        dialog.get_content_area().pack_start(Gtk.Label(label="Preset name:"), False, False, 6)
-        dialog.get_content_area().pack_start(entry, False, False, 6)
-        dialog.set_default_response(Gtk.ResponseType.OK)
-        dialog.show_all()
-        response = dialog.run()
-        name = entry.get_text().strip()
-        dialog.destroy()
-
-        if response == Gtk.ResponseType.OK and name:
-            preset = self._current_preset(name=name)
-            path = preset.save()
-            self._refresh_preset_list()
-            self.status_label.set_text("Preset saved: {}".format(path))
-
-    def on_load_preset(self, widget):
-        name = self.preset_combo.get_active_text()
-        if not name:
-            self.status_label.set_text("No preset selected.")
-            return
-        path = os.path.join(RENDER_PRESETS_DIR, RenderStylePreset._safe_filename(name))
-        try:
-            preset = RenderStylePreset.load(path)
-        except (OSError, json.JSONDecodeError) as e:
-            self.status_label.set_text("Failed to load preset: {}".format(e))
-            return
-        self._apply_preset_to_controls(preset)
-        self.status_label.set_text("Preset loaded: {}".format(name))
-
-    def on_export_old(self, widget):
-        scale_text = self.scale_combo.get_active_text()
-        scale_factor = int(scale_text[0])
-
-        dialog = Gtk.FileChooserDialog(
-            title="Export PNG", parent=self, action=Gtk.FileChooserAction.SAVE)
-        dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
-                           Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
-        file_filter = Gtk.FileFilter()
-        file_filter.set_name("PNG image (*.png)")
-        file_filter.add_pattern("*.png")
-        dialog.add_filter(file_filter)
-        dialog.set_current_name("export.png")
-        response = dialog.run()
-        filename = dialog.get_filename()
-        dialog.destroy()
-        if response != Gtk.ResponseType.OK or not filename:
-            return
-        if not filename.lower().endswith(".png"):
-            filename += ".png"
-
-        # Re-capture at the requested resolution rather than upscaling
-        # the small preview image - see VismolGLCore.render_to_image().
-        full_res_array = self.glwidget.capture_screenshot(scale_factor=scale_factor)
-        if full_res_array is None:
-            self.status_label.set_text("Failed to capture the scene in high resolution.")
-            return
-
-        full_res_img = Image.fromarray(full_res_array)
-        preset = self._current_preset()
-        final = preset.apply(full_res_img)
-        final.save(filename)
-        self.status_label.set_text("Exported: {} ({}x)".format(filename, scale_factor))
-
-    def on_export(self, widget):
-        scale_text = self.scale_combo.get_active_text()
-        scale_factor = int(scale_text[0])
-
-        dialog = Gtk.FileChooserDialog(
-            title="Export PNG",
-            parent=self,
-            action=Gtk.FileChooserAction.SAVE
-        )
-
-        dialog.add_buttons(
-            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
-            Gtk.STOCK_SAVE, Gtk.ResponseType.OK
-        )
-
-        file_filter = Gtk.FileFilter()
-        file_filter.set_name("PNG image (*.png)")
-        file_filter.add_pattern("*.png")
-        dialog.add_filter(file_filter)
-
-        # Reutiliza último diretório
-        if hasattr(self, "last_export_dir") and self.last_export_dir:
-            dialog.set_current_folder(self.last_export_dir)
-
-
-        if getattr(self,'last_export_file', False):
-            filename = self._get_unique_filename(self.last_export_file)
-        else:
-            filename = self._get_unique_filename("export.png")
-        
-
-        
-        
-        #dialog.set_current_name("export.png")
-        dialog.set_current_name(filename)
-
-        response = dialog.run()
-        filename = dialog.get_filename()
-        dialog.destroy()
-        self.last_export_file = filename
-        if response != Gtk.ResponseType.OK or not filename:
-            return
-
-        if not filename.lower().endswith(".png"):
-            filename += ".png"
-
-        # Salva diretório para próxima chamada
-        self.last_export_dir = os.path.dirname(filename)
-        
-        # Re-capture at the export resolution (with the matching depth map
-        # when the style draws its outline from the geometry)
-        preset = self._current_preset()
-        captured = self.glwidget.capture_screenshot(
-            scale_factor=scale_factor, return_depth=preset.needs_depth
-        )
-
-        if captured is None:
-            self.status_label.set_text(
-                "Failed to capture the scene in high resolution."
-            )
-            return
-
-        full_res_array, depth = captured if preset.needs_depth else (captured, None)
-        full_res_img = Image.fromarray(full_res_array)
-        final = preset.apply(full_res_img, depth)
-        final.save(filename)
-
-        self.status_label.set_text(
-            "Exported: {} ({}x)".format(filename, scale_factor)
-        )
-        
-    def _get_unique_filename(self, filepath):
-        """
-        Se filepath já existir, gera:
-        export.png
-        export_1.png
-        export_2.png
-        ...
-        """
-        if not os.path.exists(filepath):
-            return filepath
-
-        folder, filename = os.path.split(filepath)
-        base, ext = os.path.splitext(filename)
-
-        counter = 1
-        while True:
-            new_name = f"{base}_{counter}{ext}"
-            new_path = os.path.join(folder, new_name)
-
-            if not os.path.exists(new_path):
-                return new_path
-
-            counter += 1
-
-
-
-# ---- USO ----
-def open_preview(image_array, glwidget, depth=None):
-    win = PreviewWindow(image_array, glwidget, depth=depth)
-    win.show_all()

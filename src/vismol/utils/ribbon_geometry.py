@@ -283,6 +283,84 @@ def _interpolate_side_vectors ( sides, t_values ):
     return out
 
 
+# [EN] 2026-12-28: below this length, a residue's side vector projected on
+# the plane perpendicular to the chain gives no reliable direction (its O-Ca
+# vector runs almost along the chain); its twist angle is interpolated from
+# the neighbouring residues instead.
+_SIDE_RELIABLE_PROJECTION = 0.35
+
+
+def _twist_controlled_sides ( tangents, t_values, side_per_residue ):
+    """ [EN] 2026-12-28 (pinched cartoon fix). One unit side vector per
+    spline point, perpendicular to its tangent, that never turns abruptly:
+
+    1) reference frame: the side vector of residue 0 carried along the
+       spline by projection onto each new normal plane (a rotation-
+       minimizing / parallel-transport frame: it never twists by itself);
+    2) one twist angle per residue: the residue's own side vector measured
+       in that frame, unwrapped modulo 180 degrees (a ribbon looks the same
+       turned by 180 degrees), so two consecutive residues are never more
+       than 90 degrees apart. Residues whose side vector is nearly parallel
+       to the chain (projection < _SIDE_RELIABLE_PROJECTION) take the angle
+       interpolated from their reliable neighbours;
+    3) the angle is interpolated linearly in t between residues, so the
+       twist is spread evenly over the spline segment instead of piling up
+       on one ring pair.
+
+    At each residue the ribbon has the same orientation as before (the
+    residue's side vector, up to sign); only the path between residues
+    changes. """
+    m = len ( tangents )
+    n = len ( side_per_residue )
+
+    # 1) parallel-transport reference. Plain Python floats: the loop is
+    # sequential by nature and numpy per-call overhead would dominate.
+    tan_list = tangents.tolist ( )
+    first = side_per_residue[0] - np.dot ( side_per_residue[0], tangents[0] ) * tangents[0]
+    if np.linalg.norm ( first ) < 1e-3:
+        first = _arbitrary_perpendicular ( tangents[0] )
+    first = first / np.linalg.norm ( first )
+    rx, ry, rz = float ( first[0] ), float ( first[1] ), float ( first[2] )
+    ref_list = [ None ] * m
+    ref_list[0] = ( rx, ry, rz )
+    for k in range ( 1, m ):
+        tx, ty, tz = tan_list[k]
+        d = rx * tx + ry * ty + rz * tz
+        px, py, pz = rx - d * tx, ry - d * ty, rz - d * tz
+        norm = ( px * px + py * py + pz * pz ) ** 0.5
+        if norm < 1e-6:
+            # the previous reference lies along this tangent (a hairpin of
+            # the spline itself): any perpendicular keeps the frame valid.
+            p = _arbitrary_perpendicular ( tangents[k] )
+            px, py, pz = float ( p[0] ), float ( p[1] ), float ( p[2] )
+            norm = 1.0
+        rx, ry, rz = px / norm, py / norm, pz / norm
+        ref_list[k] = ( rx, ry, rz )
+    ref = np.asarray ( ref_list, dtype = np.float64 )
+    binormal = np.cross ( tangents, ref )
+
+    # 2) one angle per residue, at the spline point closest to it.
+    residue_points = np.clip ( np.searchsorted ( t_values, np.arange ( n ) - 1e-9 ), 0, m - 1 )
+    x = np.einsum ( 'ij,ij->i', side_per_residue, ref[residue_points] )
+    y = np.einsum ( 'ij,ij->i', side_per_residue, binormal[residue_points] )
+    raw = np.arctan2 ( y, x )
+    reliable = np.hypot ( x, y ) >= _SIDE_RELIABLE_PROJECTION
+    if not np.any ( reliable ):
+        angles = np.zeros ( n, dtype = np.float64 )
+    else:
+        idx = np.nonzero ( reliable )[0]
+        unwrapped = raw[idx].copy ( )
+        for j in range ( 1, len ( unwrapped ) ):
+            delta = unwrapped[j] - unwrapped[j - 1]
+            delta = ( delta + 0.5 * np.pi ) % np.pi - 0.5 * np.pi
+            unwrapped[j] = unwrapped[j - 1] + delta
+        angles = np.interp ( np.arange ( n ), idx, unwrapped )
+
+    # 3) angle at every spline point.
+    phi = np.interp ( t_values, np.arange ( n ), angles )
+    return np.cos ( phi )[:, None] * ref + np.sin ( phi )[:, None] * binormal
+
+
 def _find_ss_runs ( ss_codes ):
     """ Returns [(code, start_residue_index, end_residue_index), ...] --
     end is INCLUSIVE, matching how the arrowhead-taper lookup below wants
@@ -574,19 +652,18 @@ def build_ribbon_mesh ( chain_record, ss_codes, spline_detail = 5, settings = No
     tangents = tangents / np.where ( degenerate_tangent, 1.0, tangent_norms )[:, None]
     tangents[degenerate_tangent] = np.array ( [ 1.0, 0.0, 0.0 ] )
 
-    # re-orthogonalise side against tangent (nlerp doesn't guarantee
-    # perpendicularity) and derive the local "up" axis from both -- for
-    # every spline point at once.
-    side = side_per_point - np.einsum ( 'ij,ij->i', side_per_point, tangents )[:, None] * tangents
-    side_norms = np.linalg.norm ( side, axis = 1 )
-    degenerate_side = side_norms <= 1e-6
-    side = side / np.where ( degenerate_side, 1.0, side_norms )[:, None]
-    if np.any ( degenerate_side ):
-        # rare (side exactly parallel to tangent) -- fall back per-point,
-        # same as the pre-vectorization code; not worth batching since it
-        # essentially never triggers on a real backbone.
-        for k in np.nonzero ( degenerate_side )[0]:
-            side[k] = _arbitrary_perpendicular ( tangents[k] )
+    # [EN] 2026-12-28 (user report: the cartoon is "estrangulado" -- pinched
+    # -- in places): the side vector used to be the nlerp of the residue
+    # vectors projected on each spline point's normal plane. Where a
+    # residue's O-Ca vector is nearly parallel to the chain, that projection
+    # is tiny and its direction swings: up to ~140 degrees between two
+    # consecutive rings (measured on 1CPO). The walls join profile point e of
+    # one ring to point e of the next, so a ring-to-ring rotation of theta
+    # shrinks the tube/ribbon to cos(theta/2) of its size between them: the
+    # pinch. See _twist_controlled_sides(): a rotation-minimizing frame plus
+    # one twist angle per residue, at most 90 degrees apart, spread evenly
+    # along the spline. side_per_point is no longer used for the frame.
+    side = _twist_controlled_sides ( tangents, t_values, side_per_residue )
     normal_axis = np.cross ( tangents, side )
 
     half_widths_pt, half_heights_pt = _interpolate_half_extents_batch ( half_widths, half_heights, t_values )
