@@ -2226,7 +2226,7 @@ class VismolGLCore:
             if fbo is not None:
                 GL.glDeleteFramebuffers(1, [fbo])
             if color_tex is not None:
-                GL.glDeleteTextures(1, [color_tex])
+                GL.glDeleteTextures([color_tex])  # PyOpenGL wrapper: array only, size inferred
             if depth_rbo is not None:
                 GL.glDeleteRenderbuffers(1, [depth_rbo])
 
