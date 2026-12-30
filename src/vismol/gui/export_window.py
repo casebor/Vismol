@@ -100,9 +100,8 @@ class ExportWindow(Gtk.Window):
         self._saved_path = None
 
         self.set_default_size(1040, 680)
-        top = glwidget.get_toplevel()
-        if isinstance(top, Gtk.Window):
-            self.set_transient_for(top)
+        # not a child of the main window: it has its own taskbar entry and can be minimised, and
+        # does not cover the 3D view when the user goes back to it
         self.connect("destroy", self._on_destroy)
         self.connect("delete-event", self._on_delete)
         self.connect("key-press-event", self._on_key)
